@@ -1,0 +1,11 @@
+node_modules/
+build/
+lib/
+*.js
+*.d.ts
+*.map
+!esbuild.ts
+!gateway/
+pnpm-lock.yaml
+package-lock.json
+.DS_Store

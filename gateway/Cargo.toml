@@ -1,0 +1,22 @@
+[package]
+name = "peer2panda-gateway"
+version = "0.1.0"
+edition = "2021"
+description = "Sidecar gateway wrapping the p2panda v0.7 stack, exposing a REST API for the peer2panda AD4M Link Language"
+license = "MIT"
+
+[[bin]]
+name = "peer2panda-gateway"
+path = "src/main.rs"
+
+[dependencies]
+p2panda = "=0.7.0"
+p2panda-core = "=0.7.0"
+tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = "0.7"
+
+[profile.release]
+opt-level = 2

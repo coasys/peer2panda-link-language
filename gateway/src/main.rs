@@ -1,0 +1,63 @@
+//! peer2panda Sidecar Gateway
+//!
+//! A small [axum] HTTP server wrapping the pure-Rust [p2panda] v0.7 stack,
+//! exposing the REST API consumed by the peer2panda AD4M Link Language.
+//!
+//! The gateway owns a single p2panda node — an Ed25519 signing key, a SQLite
+//! operation store, and an iroh-backed peer-to-peer network. Each AD4M
+//! perspective maps to one p2panda topic. Link expressions are published as
+//! signed, append-only CBOR operations and gossiped to peers subscribed to the
+//! same topic; a stream-processor task materialises them into an in-memory
+//! triple index and a monotonic change log so the language can pull incremental
+//! diffs with a scalar `since` token.
+//!
+//! ## Configuration (environment)
+//!
+//! | Variable       | Default            | Meaning                                  |
+//! |----------------|--------------------|------------------------------------------|
+//! | `PORT`         | `7780`             | HTTP listen port                         |
+//! | `DATABASE_URL` | `sqlite::memory:`  | p2panda operation store (sqlx URL)       |
+
+mod node;
+mod routes;
+mod state;
+
+use std::sync::Arc;
+
+use axum::{
+    routing::{get, post},
+    Router,
+};
+
+use state::AppState;
+
+fn port() -> u16 {
+    std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(7780)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let state = Arc::new(AppState::new());
+
+    let app = Router::new()
+        .route("/status", get(routes::status))
+        .route("/node/init", post(routes::node_init))
+        .route(
+            "/triples",
+            get(routes::get_triples)
+                .post(routes::post_triples)
+                .delete(routes::delete_triples),
+        )
+        .route("/sync", get(routes::sync))
+        .with_state(state);
+
+    let port = port();
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+    println!("[gateway] peer2panda gateway listening on http://0.0.0.0:{port}");
+
+    axum::serve(listener, app).await?;
+    Ok(())
+}
