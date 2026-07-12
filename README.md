@@ -97,7 +97,6 @@ Publish `build/bundle.js` with the template parameters:
 | `perspective-query` | ✅ | Local indexed store (by source, target, predicate) |
 | `peers` | ✅ | Basic peer tracking |
 | `telepresence` | ❌ | Ephemeral messaging not yet mapped onto p2panda gossip |
-| `interactions` | ❌ | Not applicable for link languages |
 
 ## Development
 
