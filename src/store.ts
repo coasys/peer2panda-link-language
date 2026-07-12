@@ -11,7 +11,10 @@
  *   links-by-source/{source}/{hash}  → link-hash
  *   links-by-target/{target}/{hash}  → link-hash
  *   links-by-pred/{predicate}/{hash} → link-hash
- *   revision                         → last known sync token
+ *   revision                         → last version-vector digest (gateway revision)
+ *   heads                            → JSON version vector (author → seq_num)
+ *   ophash/{triple-key}              → op-hash of the add for that triple, so a
+ *                                      removal can carry the original op-hash
  */
 
 import { getStorage } from "./adapters.js";
@@ -188,6 +191,67 @@ export function getRevision(): string | null {
 
 export function setRevision(rev: string): void {
     getStorage().put(REVISION_KEY, rev);
+}
+
+// ---------------------------------------------------------------------------
+// Version vector (per-author log heights) — drives head-based sync
+// ---------------------------------------------------------------------------
+
+const HEADS_KEY = "heads";
+
+/** Per-author log heights: author (verifying-key hex) → highest seq_num seen. */
+export type Heads = Record<string, number>;
+
+export function getHeads(): Heads {
+    const raw = getStorage().get(HEADS_KEY);
+    if (!raw) return {};
+    try {
+        return JSON.parse(raw) as Heads;
+    } catch {
+        return {};
+    }
+}
+
+export function setHeads(heads: Heads): void {
+    getStorage().put(HEADS_KEY, JSON.stringify(heads));
+}
+
+/**
+ * Merge in a set of heads, keeping the max seq_num per author. Monotone: never
+ * lowers a known head (a version vector only advances).
+ */
+export function mergeHeads(incoming: Heads): void {
+    const current = getHeads();
+    let changed = false;
+    for (const [author, seq] of Object.entries(incoming)) {
+        if (current[author] === undefined || seq > current[author]) {
+            current[author] = seq;
+            changed = true;
+        }
+    }
+    if (changed) setHeads(current);
+}
+
+// ---------------------------------------------------------------------------
+// Triple-key → op-hash map — lets removals carry the ORIGINAL add op-hash
+// ---------------------------------------------------------------------------
+
+const OPHASH_PREFIX = "ophash/";
+
+/** Record the op-hash of the add that produced `tripleKey`. */
+export function setOpHash(tripleKey: string, opHash: string): void {
+    if (!opHash) return;
+    getStorage().put(`${OPHASH_PREFIX}${tripleKey}`, opHash);
+}
+
+/** Look up the op-hash of the add for `tripleKey`, if known. */
+export function getOpHash(tripleKey: string): string | null {
+    return getStorage().get(`${OPHASH_PREFIX}${tripleKey}`);
+}
+
+/** Forget the op-hash mapping for `tripleKey` (after its link is removed). */
+export function clearOpHash(tripleKey: string): void {
+    getStorage().delete(`${OPHASH_PREFIX}${tripleKey}`);
 }
 
 // ---------------------------------------------------------------------------

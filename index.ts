@@ -12,11 +12,17 @@
  * - ALDK language (Deno runtime) ↔ httpFetch ↔ peer2panda gateway (Rust + p2panda)
  * - Each AD4M perspective maps to one p2panda topic
  * - Links are published as signed, append-only CBOR operations over iroh
- *   (QUIC/TLS 1.3), gossiped to peers subscribed to the same topic and
- *   synced via p2panda's log-height "have" protocol
- * - The gateway materialises a monotonic revision log from its
- *   processed-operation stream so the language can pull incremental diffs
- *   with a scalar `since` token
+ *   (QUIC/TLS 1.3), gossiped to peers subscribed to the same topic. These
+ *   per-author op-logs are p2panda's native partial order (the diff-DAG).
+ * - Sync rides that partial order: the language sends its per-author log
+ *   heights (`have`) and the gateway returns exactly the ops it is missing as
+ *   first-class add / removal diff entries, plus the gateway's own heads.
+ * - `currentRevision` is the content-hash digest of the per-author op-heads
+ *   (a version-vector digest) — deterministic, advances with every new op, and
+ *   restart-stable. There is no `rev-{seq}` counter and no timestamp fallback.
+ * - Concurrent same-key edits converge via an OR-Set (observed-remove set)
+ *   keyed by op-hash: a removal carries the ORIGINAL add's op-hash so the
+ *   gateway tombstones the exact op.
  */
 
 import {
@@ -28,9 +34,9 @@ import {
 
 import type { PerspectiveDiff } from "./src/types.js";
 import * as store from "./src/store.js";
-import { performSync, resetKnownTriples, markTriplesKnown } from "./src/sync.js";
+import { performSync, resetKnownTriples, markTriplesKnown, unmarkTripleKnown } from "./src/sync.js";
 import * as api from "./src/peer2panda-api.js";
-import { diffToTriples } from "./src/translate.js";
+import { diffToTriples, tripleKey } from "./src/translate.js";
 
 // Adapter imports (interfaces for singletons, Deno impls for init)
 import { initTransport, initStorage } from "./src/adapters.js";
@@ -166,18 +172,30 @@ const language = defineLanguage({
             // 3. Ensure gateway connection
             await ensureConnected();
 
-            // 4. Translate links to triples and publish to the gateway
-            const { additions, removals } = diffToTriples(diff);
+            // 4. Translate links to triples and publish to the gateway.
+            //    Removals resolve the ORIGINAL add's op-hash from the local
+            //    triple-key → op-hash map, so they travel as first-class
+            //    observed-remove ops carrying that hash (not a lossy tombstone).
+            const { additions, removals } = diffToTriples(diff, store.getOpHash);
 
             if (additions.length > 0) {
                 const rev = await api.addTriples(additions);
                 if (rev) store.setRevision(rev);
+                // The winning add op-hash is stamped back on the next sync's
+                // `opHash`; marking the keys known is enough to publish now.
                 markTriplesKnown(additions);
             }
 
             if (removals.length > 0) {
                 const rev = await api.removeTriples(removals);
                 if (rev) store.setRevision(rev);
+                // The removed adds are gone locally: forget their op-hash
+                // mapping and drop them from the known-key set.
+                for (const t of removals) {
+                    const key = tripleKey(t);
+                    store.clearOpHash(key);
+                    unmarkTripleKnown(key);
+                }
             }
 
             // 5. Emit diff so other local subscribers are notified
@@ -211,6 +229,9 @@ const language = defineLanguage({
         },
 
         async currentRevision() {
+            // The version-vector digest folded in from the gateway on the last
+            // sync/commit — a content hash of per-author op-heads, never a
+            // counter or timestamp. Empty until the first cycle populates it.
             return store.getRevision() || "";
         },
     },

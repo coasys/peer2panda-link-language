@@ -1,5 +1,11 @@
 /**
- * Tests for sync logic with mock transport.
+ * Tests for the head-based sync path.
+ *
+ * Sync rides the p2panda op-log partial order: `performSync` sends the local
+ * per-author heads (the version vector) as `have`, folds the missing ops the
+ * gateway returns, adopts the gateway's version-vector digest as the revision,
+ * and advances the heads. There is NO `Date.now()` snapshot fallback — a
+ * gateway error yields an empty diff and leaves the revision untouched.
  */
 
 import { describe, it, beforeEach } from "node:test";
@@ -11,9 +17,9 @@ import type { Transport, TransportResponse } from "../src/adapters.js";
 import { initTransport } from "../src/adapters.js";
 import * as store from "../src/store.js";
 import * as api from "../src/peer2panda-api.js";
-import { performSync, resetKnownTriples, markTriplesKnown } from "../src/sync.js";
+import { performSync, resetKnownTriples } from "../src/sync.js";
+import { tripleKey } from "../src/translate.js";
 import type { PandaTriple } from "../src/peer2panda-api.js";
-import type { LinkExpression } from "../src/types.js";
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -30,17 +36,22 @@ class MockStorage implements StorageAdapter {
 }
 
 /**
- * Mock transport that returns canned responses based on URL patterns.
+ * Mock transport that records the last requested URL and returns a canned
+ * response matched by URL substring. Lets a test both drive and inspect sync.
  */
 class MockTransport implements Transport {
-    private responses: Map<string, TransportResponse> = new Map();
+    private responses: Array<{ pattern: string; resp: TransportResponse }> = [];
+    lastUrl = "";
 
-    /** Register a canned response for a URL pattern. */
+    /** Register a canned response for a URL substring pattern. */
     respond(urlPattern: string, status: number, body: unknown): void {
-        this.responses.set(urlPattern, {
-            status,
-            headers: {},
-            body: typeof body === "string" ? body : JSON.stringify(body),
+        this.responses.push({
+            pattern: urlPattern,
+            resp: {
+                status,
+                headers: {},
+                body: typeof body === "string" ? body : JSON.stringify(body),
+            },
         });
     }
 
@@ -50,11 +61,9 @@ class MockTransport implements Transport {
         _headers: Record<string, string>,
         _body: string,
     ): Promise<TransportResponse> {
-        // Try exact match first, then prefix match
-        for (const [pattern, resp] of this.responses) {
-            if (url.includes(pattern)) {
-                return resp;
-            }
+        this.lastUrl = url;
+        for (const { pattern, resp } of this.responses) {
+            if (url.includes(pattern)) return resp;
         }
         return { status: 404, headers: {}, body: "Not found" };
     }
@@ -95,35 +104,104 @@ function setup(): void {
 }
 
 // ---------------------------------------------------------------------------
-// Tests
+// Cold-start bootstrap
 // ---------------------------------------------------------------------------
 
-describe("sync: performSync with incremental sync", () => {
+describe("sync: cold-start bootstrap", () => {
     beforeEach(setup);
 
-    it("applies additions from gateway sync response", async () => {
-        const triple = makeTriple();
+    it("sends empty have when no local heads exist", async () => {
         mockTransport.respond("/sync", 200, {
-            revision: "rev-1",
+            revision: "digest-boot",
+            heads: {},
+            additions: [],
+            removals: [],
+            bootstrap: true,
+        });
+
+        await performSync();
+
+        // No heads → no `have` query param at all (genuine cold start).
+        assert.ok(mockTransport.lastUrl.includes("/sync"));
+        assert.ok(!mockTransport.lastUrl.includes("have="));
+    });
+
+    it("folds the bootstrap set and adopts the gateway digest + heads", async () => {
+        const triple = makeTriple({ opHash: "op-1" });
+        mockTransport.respond("/sync", 200, {
+            revision: "digest-boot",
+            heads: { "did:key:z6MkTest": 0 },
             additions: [triple],
             removals: [],
+            bootstrap: true,
         });
 
         const diff = await performSync();
 
         assert.equal(diff.additions.length, 1);
-        assert.equal(diff.removals.length, 0);
         assert.equal(diff.additions[0].data.source, "ad4m://subject/1");
-        assert.equal(diff.additions[0].data.target, "ad4m://object/1");
-
-        // Verify stored in local store
         assert.equal(store.allLinks().links.length, 1);
-        assert.equal(store.getRevision(), "rev-1");
+        // Revision is the gateway's version-vector digest — not a counter.
+        assert.equal(store.getRevision(), "digest-boot");
+        // Heads advanced from the gateway.
+        assert.deepEqual(store.getHeads(), { "did:key:z6MkTest": 0 });
+        // The winning add's op-hash was recorded for future first-class removals.
+        assert.equal(store.getOpHash(tripleKey(triple)), "op-1");
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Steady-state incremental sync
+// ---------------------------------------------------------------------------
+
+describe("sync: steady-state incremental", () => {
+    beforeEach(setup);
+
+    it("sends known heads as the have query value", async () => {
+        store.setHeads({ "did:key:zA": 3, "did:key:zB": 1 });
+        mockTransport.respond("/sync", 200, {
+            revision: "digest-1",
+            heads: { "did:key:zA": 3, "did:key:zB": 1 },
+            additions: [],
+            removals: [],
+            bootstrap: false,
+        });
+
+        await performSync();
+
+        // `have` is author:seq pairs, authors sorted, joined by comma.
+        // URL-encoded, the comma becomes %2C.
+        const decoded = decodeURIComponent(mockTransport.lastUrl);
+        assert.ok(decoded.includes("have="));
+        assert.ok(decoded.includes("did:key:zA:3"));
+        assert.ok(decoded.includes("did:key:zB:1"));
     });
 
-    it("applies removals from gateway sync response", async () => {
-        // First add a link locally
-        const link: LinkExpression = {
+    it("folds an incremental addition and advances heads", async () => {
+        store.setHeads({ "did:key:zA": 0 });
+        const triple = makeTriple({ subject: "ad4m://new", author: "did:key:zA", opHash: "op-new" });
+        mockTransport.respond("/sync", 200, {
+            revision: "digest-2",
+            heads: { "did:key:zA": 1 },
+            additions: [triple],
+            removals: [],
+            bootstrap: false,
+        });
+
+        const diff = await performSync();
+
+        assert.equal(diff.additions.length, 1);
+        assert.equal(diff.additions[0].data.source, "ad4m://new");
+        assert.equal(store.getRevision(), "digest-2");
+        assert.deepEqual(store.getHeads(), { "did:key:zA": 1 });
+        assert.equal(store.getOpHash(tripleKey(triple)), "op-new");
+    });
+
+    it("folds a first-class removal and clears the op-hash mapping", async () => {
+        // Seed a link + its op-hash locally (as if a prior add had been folded).
+        const triple = makeTriple();
+        const key = tripleKey(triple);
+        store.putLink({
             author: "did:key:z6MkTest",
             timestamp: "2026-01-01T00:00:00.000Z",
             data: {
@@ -132,98 +210,96 @@ describe("sync: performSync with incremental sync", () => {
                 predicate: "ad4m://predicate/knows",
             },
             proof: { signature: "", key: "" },
-        };
-        store.putLink(link);
+        });
+        store.setOpHash(key, "op-orig");
+        store.setHeads({ "did:key:z6MkTest": 0 });
         assert.equal(store.allLinks().links.length, 1);
 
-        const triple = makeTriple();
+        // The gateway returns the same triple as a first-class removal.
         mockTransport.respond("/sync", 200, {
-            revision: "rev-2",
+            revision: "digest-3",
+            heads: { "did:key:z6MkTest": 1 },
             additions: [],
-            removals: [triple],
+            removals: [{ ...triple, removedOp: "op-orig", opHash: "op-remove" }],
+            bootstrap: false,
         });
 
         const diff = await performSync();
 
-        assert.equal(diff.additions.length, 0);
         assert.equal(diff.removals.length, 1);
-        assert.equal(store.getRevision(), "rev-2");
+        assert.equal(store.allLinks().links.length, 0);
+        assert.equal(store.getRevision(), "digest-3");
+        // The op-hash mapping for the removed triple is forgotten.
+        assert.equal(store.getOpHash(key), null);
     });
 
-    it("returns empty diff when no changes", async () => {
+    it("returns an empty diff when the gateway has nothing new", async () => {
+        store.setHeads({ "did:key:zA": 5 });
+        store.setRevision("digest-stable");
         mockTransport.respond("/sync", 200, {
-            revision: "rev-0",
+            revision: "digest-stable",
+            heads: { "did:key:zA": 5 },
             additions: [],
             removals: [],
+            bootstrap: false,
         });
 
         const diff = await performSync();
         assert.equal(diff.additions.length, 0);
         assert.equal(diff.removals.length, 0);
+        assert.equal(store.getRevision(), "digest-stable");
     });
 });
 
-describe("sync: performSync with full fetch fallback", () => {
+// ---------------------------------------------------------------------------
+// No snapshot / Date.now fallback
+// ---------------------------------------------------------------------------
+
+describe("sync: no timestamp fallback on gateway error", () => {
     beforeEach(setup);
 
-    it("falls back to full triple fetch when sync endpoint returns error", async () => {
-        // Make /sync fail
+    it("returns an empty diff and does NOT fabricate a revision when /sync fails", async () => {
+        store.setRevision("digest-prev");
+        store.setHeads({ "did:key:zA": 2 });
         mockTransport.respond("/sync", 500, "Internal error");
 
-        // But /triples returns data
-        const triple = makeTriple({ subject: "ad4m://new/item" });
-        mockTransport.respond("/triples", 200, { triples: [triple] });
-
         const diff = await performSync();
 
-        assert.equal(diff.additions.length, 1);
-        assert.equal(diff.additions[0].data.source, "ad4m://new/item");
+        assert.equal(diff.additions.length, 0);
+        assert.equal(diff.removals.length, 0);
+        // Revision is untouched — no `full-sync-<Date.now()>`, no counter bump.
+        assert.equal(store.getRevision(), "digest-prev");
+        // Heads are untouched.
+        assert.deepEqual(store.getHeads(), { "did:key:zA": 2 });
     });
 
-    it("detects removals in full-fetch mode", async () => {
-        // Mark a triple as known
-        const oldTriple = makeTriple({ subject: "ad4m://old" });
-        markTriplesKnown([oldTriple]);
-
-        // Add corresponding link to local store
-        const oldLink: LinkExpression = {
-            author: "did:key:z6MkTest",
-            timestamp: "2026-01-01T00:00:00.000Z",
-            data: { source: "ad4m://old", target: "ad4m://object/1", predicate: "ad4m://predicate/knows" },
-            proof: { signature: "", key: "" },
-        };
-        store.putLink(oldLink);
-
-        // /sync fails, /triples returns different set (old triple gone)
+    it("never emits a revision containing a timestamp", async () => {
         mockTransport.respond("/sync", 500, "error");
-        const newTriple = makeTriple({ subject: "ad4m://new" });
-        mockTransport.respond("/triples", 200, { triples: [newTriple] });
-
-        const diff = await performSync();
-
-        // Should have one addition (new) and one removal (old)
-        assert.equal(diff.additions.length, 1);
-        assert.equal(diff.additions[0].data.source, "ad4m://new");
-        assert.equal(diff.removals.length, 1);
-        assert.equal(diff.removals[0].data.source, "ad4m://old");
+        await performSync();
+        const rev = store.getRevision();
+        // Cold start + failure → revision stays null (never a timestamp string).
+        assert.equal(rev, null);
     });
 });
 
-describe("sync: markTriplesKnown", () => {
+// ---------------------------------------------------------------------------
+// Monotone heads
+// ---------------------------------------------------------------------------
+
+describe("sync: heads are monotone", () => {
     beforeEach(setup);
 
-    it("prevents duplicates on subsequent syncs", async () => {
-        const triple = makeTriple();
+    it("never lowers a known head when the gateway reports a smaller seq", async () => {
+        store.setHeads({ "did:key:zA": 9 });
+        mockTransport.respond("/sync", 200, {
+            revision: "digest-x",
+            heads: { "did:key:zA": 4 }, // stale/smaller — must be ignored
+            additions: [],
+            removals: [],
+            bootstrap: false,
+        });
 
-        // First sync — returns the triple
-        mockTransport.respond("/sync", 500, "error");
-        mockTransport.respond("/triples", 200, { triples: [triple] });
-
-        const diff1 = await performSync();
-        assert.equal(diff1.additions.length, 1);
-
-        // Second sync — same triple, should be no additions
-        const diff2 = await performSync();
-        assert.equal(diff2.additions.length, 0);
+        await performSync();
+        assert.deepEqual(store.getHeads(), { "did:key:zA": 9 });
     });
 });

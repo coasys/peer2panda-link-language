@@ -1,12 +1,19 @@
 /**
- * Sync logic — polls the peer2panda gateway for remote changes
- * and applies the diff to the local store.
+ * Sync logic — reconciles with the peer2panda gateway by riding the native
+ * p2panda op-log partial order.
  *
- * The gateway aggregates operations arriving from all peers over the
- * p2panda network into a monotonic revision log; a sync cycle pulls
- * everything after our last known revision. A full-fetch fallback keeps
- * the language correct against a gateway that has no record of our token
- * (e.g. after a gateway restart with a fresh in-memory log).
+ * The gateway aggregates the signed, append-only operations arriving from all
+ * peers over the p2panda network into per-author logs (a real partial order —
+ * the diff-DAG). A sync cycle sends our per-author log heights (the version
+ * vector) as `have`, and the gateway returns exactly the operations we are
+ * missing — as first-class add / removal diff entries — together with the new
+ * version-vector digest (`revision`) and its own heads. We fold those ops into
+ * the local store and advance our version vector.
+ *
+ * There is NO snapshot / `Date.now()` fallback: the revision is always the
+ * gateway's content-hash digest of per-author op-heads. The only non-incremental
+ * path is a genuine cold start (no local heads yet), which the gateway serves as
+ * an explicit bootstrap of the full folded set — clearly separated below.
  *
  * Uses Transport and Storage adapters (never imports ad4m:host directly).
  */
@@ -14,7 +21,7 @@
 import type { PerspectiveDiff, LinkExpression } from "./types.js";
 import * as store from "./store.js";
 import * as api from "./peer2panda-api.js";
-import { tripleToLink, tripleKey, computeTripleDiff } from "./translate.js";
+import { tripleToLink, tripleKey } from "./translate.js";
 import type { PandaTriple } from "./peer2panda-api.js";
 
 // ---------------------------------------------------------------------------
@@ -52,76 +59,60 @@ export function unmarkTripleKnown(key: string): void {
 // ---------------------------------------------------------------------------
 
 /**
- * Perform a sync cycle: fetch remote changes from the gateway,
- * compute the diff against known state, apply to the local store.
+ * Fold a set of gateway add / removal triples into the local store, recording
+ * op-hashes for adds (so future removals can carry the original hash) and
+ * updating the known-key set. Returns the resulting `PerspectiveDiff`.
  */
-export async function performSync(): Promise<PerspectiveDiff> {
-    const currentRevision = store.getRevision() || undefined;
-
-    // Try incremental sync first
-    const syncResp = await api.syncSince(currentRevision);
-
-    if (syncResp) {
-        // Gateway supports incremental sync — use the provided diff
-        if (syncResp.revision) {
-            store.setRevision(syncResp.revision);
-        }
-
-        const additions: LinkExpression[] = syncResp.additions.map(tripleToLink);
-        const removals: LinkExpression[] = syncResp.removals.map(tripleToLink);
-
-        // Update known triple keys
-        for (const t of syncResp.additions) {
-            _knownTripleKeys.add(tripleKey(t));
-        }
-        for (const t of syncResp.removals) {
-            _knownTripleKeys.delete(tripleKey(t));
-        }
-
-        // Apply to local store
-        const diff: PerspectiveDiff = { additions, removals };
-        if (additions.length > 0 || removals.length > 0) {
-            store.applyDiff(diff);
-        }
-
-        return diff;
+function foldSyncResponse(syncResp: api.SyncResponse): PerspectiveDiff {
+    // Adopt the gateway's version-vector digest as our revision, and advance our
+    // per-author heads. Both come straight from the op-DAG — never a timestamp.
+    if (syncResp.revision) {
+        store.setRevision(syncResp.revision);
+    }
+    if (syncResp.heads) {
+        store.mergeHeads(syncResp.heads);
     }
 
-    // Fallback: full triple fetch + diff computation
-    const remoteTriples = await api.getTriples();
+    const additions: LinkExpression[] = [];
+    for (const t of syncResp.additions) {
+        const key = tripleKey(t);
+        _knownTripleKeys.add(key);
+        if (t.opHash) store.setOpHash(key, t.opHash);
+        additions.push(tripleToLink(t));
+    }
 
-    const { additions: newTriples, removals: removedKeys } = computeTripleDiff(
-        _knownTripleKeys,
-        remoteTriples,
-    );
-
-    const additions: LinkExpression[] = newTriples.map(tripleToLink);
-
-    // For removals, find the links in our store that correspond to the
-    // removed triple keys.
     const removals: LinkExpression[] = [];
-    for (const key of removedKeys) {
-        const [subject, predicate, object] = key.split("|");
-        const matching = store.queryLinks({ source: subject });
-        for (const link of matching) {
-            if (link.data.target === object &&
-                (link.data.predicate || "") === (predicate || "")) {
-                removals.push(link);
-            }
-        }
+    for (const t of syncResp.removals) {
+        const key = tripleKey(t);
+        _knownTripleKeys.delete(key);
+        store.clearOpHash(key);
+        removals.push(tripleToLink(t));
     }
 
-    // Update known triple keys
-    _knownTripleKeys = new Set(remoteTriples.map(tripleKey));
-
-    // Update revision to current time (full-fetch fallback)
-    store.setRevision(`full-sync-${Date.now()}`);
-
-    // Apply to local store
     const diff: PerspectiveDiff = { additions, removals };
     if (additions.length > 0 || removals.length > 0) {
         store.applyDiff(diff);
     }
-
     return diff;
+}
+
+/**
+ * Perform a sync cycle: send our per-author heads, fold the missing operations
+ * the gateway returns into the local store, and adopt the new revision digest.
+ *
+ * Cold start (no local heads) sends empty heads, which the gateway serves as a
+ * bootstrap of the full folded set. Every subsequent cycle is a genuine
+ * incremental op-log walk.
+ */
+export async function performSync(): Promise<PerspectiveDiff> {
+    const heads = store.getHeads();
+    const syncResp = await api.syncSince(heads);
+
+    if (!syncResp) {
+        // Gateway unreachable / error — do not fabricate a revision or diff.
+        // Convergence resumes on the next cycle once the gateway responds.
+        return { additions: [], removals: [] };
+    }
+
+    return foldSyncResponse(syncResp);
 }

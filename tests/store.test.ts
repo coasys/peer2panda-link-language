@@ -243,3 +243,76 @@ describe("store: revision tracking", () => {
         assert.equal(store.getRevision(), "rev-2");
     });
 });
+
+// ---------------------------------------------------------------------------
+// version vector (per-author heads)
+// ---------------------------------------------------------------------------
+
+describe("store: heads (version vector)", () => {
+    beforeEach(setup);
+
+    it("returns an empty map initially", () => {
+        assert.deepEqual(store.getHeads(), {});
+    });
+
+    it("stores and retrieves heads", () => {
+        store.setHeads({ "did:key:zA": 3, "did:key:zB": 0 });
+        assert.deepEqual(store.getHeads(), { "did:key:zA": 3, "did:key:zB": 0 });
+    });
+
+    it("mergeHeads adds unseen authors", () => {
+        store.setHeads({ "did:key:zA": 1 });
+        store.mergeHeads({ "did:key:zB": 2 });
+        assert.deepEqual(store.getHeads(), { "did:key:zA": 1, "did:key:zB": 2 });
+    });
+
+    it("mergeHeads keeps the max seq per author (monotone)", () => {
+        store.setHeads({ "did:key:zA": 5 });
+        store.mergeHeads({ "did:key:zA": 8 });
+        assert.deepEqual(store.getHeads(), { "did:key:zA": 8 });
+    });
+
+    it("mergeHeads never lowers a known head", () => {
+        store.setHeads({ "did:key:zA": 9 });
+        store.mergeHeads({ "did:key:zA": 4 });
+        assert.deepEqual(store.getHeads(), { "did:key:zA": 9 });
+    });
+
+    it("tolerates malformed stored heads JSON", () => {
+        // Corrupt the KV value directly through a fresh adapter handle, then
+        // verify getHeads degrades to {} instead of throwing.
+        const corrupt = new MockStorage();
+        corrupt.put("heads", "{not valid json");
+        initStorage(corrupt);
+        store.initStore(simpleHash);
+        assert.deepEqual(store.getHeads(), {});
+    });
+});
+
+// ---------------------------------------------------------------------------
+// triple-key → op-hash map (first-class removals)
+// ---------------------------------------------------------------------------
+
+describe("store: op-hash map", () => {
+    beforeEach(setup);
+
+    it("returns null for an unknown triple key", () => {
+        assert.equal(store.getOpHash("s|p|o"), null);
+    });
+
+    it("records and retrieves an op-hash", () => {
+        store.setOpHash("s|p|o", "op-abc");
+        assert.equal(store.getOpHash("s|p|o"), "op-abc");
+    });
+
+    it("ignores an empty op-hash", () => {
+        store.setOpHash("s|p|o", "");
+        assert.equal(store.getOpHash("s|p|o"), null);
+    });
+
+    it("clears a recorded op-hash", () => {
+        store.setOpHash("s|p|o", "op-abc");
+        store.clearOpHash("s|p|o");
+        assert.equal(store.getOpHash("s|p|o"), null);
+    });
+});

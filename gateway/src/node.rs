@@ -6,11 +6,18 @@
 //!   can publish operations without naming p2panda's internal handle types;
 //! * a **processor** task owning the operation stream ([`StreamFrom::Start`],
 //!   so the full history is replayed on startup) — the *single writer* to the
-//!   triple index and change log.
+//!   authoritative op-log, the version vector and the derived fold.
 //!
 //! Publishing and reading are thus decoupled through the p2panda operation
 //! log: a write is only visible once its operation has been processed, which
 //! is exactly the guarantee [`crate::routes`] waits on for read-your-writes.
+//!
+//! Every processed operation carries its native provenance — the BLAKE3
+//! op-hash ([`ProcessedOperation::id`]), the author verifying-key
+//! ([`ProcessedOperation::author`], = the p2panda log id) and the per-author
+//! `seq_num` from the header. That provenance is what makes the AD4M
+//! `currentRevision` a real hash into the op-DAG rather than a synthetic
+//! counter.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +26,7 @@ use futures_util::StreamExt;
 use p2panda::streams::{StreamEvent, StreamFrom};
 use p2panda_core::{Hash, SigningKey, Topic};
 
-use crate::state::{AppState, ChangeEntry, LinkRecord, PandaTriple, PublishReq};
+use crate::state::{AppState, LinkRecord, PandaTriple, PublishReq};
 
 fn database_url() -> String {
     std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite::memory:".to_string())
@@ -90,14 +97,16 @@ pub async fn ensure_bound(
             match event {
                 StreamEvent::Processed { operation, .. } => {
                     let record: LinkRecord = operation.message().clone();
-                    let hash = operation.id().to_string();
-                    apply_record(&proc_state, &hash, &record);
+                    let op_hash = operation.id().to_hex();
+                    let author = operation.author().to_hex();
+                    let seq_num = operation.processed().header().seq_num;
+                    apply_record(&proc_state, &op_hash, &author, seq_num, record);
                 }
                 StreamEvent::ReplayStarted { total_operations } => {
                     println!("[gateway] replaying {total_operations} operation(s) from log");
                 }
                 StreamEvent::ReplayEnded => {
-                    println!("[gateway] replay complete — index rebuilt");
+                    println!("[gateway] replay complete — op-log + version vector rebuilt");
                 }
                 _ => {}
             }
@@ -113,38 +122,27 @@ pub async fn ensure_bound(
     Ok((node_id, topic_display))
 }
 
-/// Apply one processed operation to the index + change log. Single-writer, so
-/// this is the only place `Inner` is mutated.
-fn apply_record(state: &AppState, hash: &str, record: &LinkRecord) {
-    let triple = record.to_triple();
-    let seq;
-    {
+/// Apply one processed operation to the authoritative op-log + derived fold.
+/// Single-writer, so this is the only place `Inner` is mutated at runtime.
+fn apply_record(state: &AppState, op_hash: &str, author: &str, seq_num: u32, record: LinkRecord) {
+    let newly = {
         let mut inner = state.inner.lock().unwrap();
-        inner.seq += 1;
-        seq = inner.seq;
+        inner.apply_op(op_hash, author, seq_num, record)
+    };
 
-        let mut entry = ChangeEntry {
-            seq,
-            additions: Vec::new(),
-            removals: Vec::new(),
-        };
-
-        if record.op == "remove" {
-            inner.index.remove(&triple.key());
-            entry.removals.push(triple);
-        } else {
-            inner.index.insert(triple.key(), triple.clone());
-            entry.additions.push(triple);
-        }
-        inner.change_log.push(entry);
+    if newly {
+        state.applied.lock().unwrap().insert(op_hash.to_string());
+        state.notify.notify_waiters();
     }
-
-    state.applied.lock().unwrap().insert(hash.to_string(), seq);
-    state.notify.notify_waiters();
 }
 
 /// Publish `triples` under operation `op` (`"add"`/`"remove"`) and wait until
-/// the last one has been processed. Returns the resulting revision string.
+/// the last one has been processed. Returns the resulting revision digest.
+///
+/// For removals that omit the original add's op-hash, the gateway resolves the
+/// specific observed add for that triple key from the live-add set, so the
+/// published removal is a first-class observed-remove that converges across
+/// replicas.
 pub async fn publish_and_wait(
     state: &Arc<AppState>,
     triples: &[PandaTriple],
@@ -154,10 +152,20 @@ pub async fn publish_and_wait(
 
     let mut last_hash: Option<String> = None;
     for t in triples {
+        let mut record = LinkRecord::from_triple(op, t);
+
+        // Removal without an explicit original hash: resolve the observed add.
+        if record.is_remove() && record.removed_op.is_empty() {
+            let key = t.key();
+            if let Some(add_hash) = state.inner.lock().unwrap().observed_add(&key) {
+                record.removed_op = add_hash;
+            }
+        }
+
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         sender
             .send(PublishReq {
-                record: LinkRecord::from_triple(op, t),
+                record,
                 reply: reply_tx,
             })
             .await
@@ -170,25 +178,25 @@ pub async fn publish_and_wait(
 
     match last_hash {
         Some(hash) => Ok(wait_applied(state, &hash).await),
-        None => Ok(state.inner.lock().unwrap().current_revision()),
+        None => Ok(state.inner.lock().unwrap().revision_digest()),
     }
 }
 
-/// Wait until `hash` has been applied by the processor, returning its revision.
-/// Falls back to the current revision after a short deadline so a stalled
-/// publish can never hang a request indefinitely.
+/// Wait until `hash` has been applied by the processor, returning the resulting
+/// revision digest. Falls back to the current revision after a short deadline so
+/// a stalled publish can never hang a request indefinitely.
 async fn wait_applied(state: &Arc<AppState>, hash: &str) -> String {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         // Arm the notification BEFORE checking, to avoid a lost wakeup.
         let notified = state.notify.notified();
-        if let Some(&seq) = state.applied.lock().unwrap().get(hash) {
-            return format!("rev-{seq}");
+        if state.applied.lock().unwrap().contains(hash) {
+            return state.inner.lock().unwrap().revision_digest();
         }
         tokio::select! {
             _ = notified => {}
             _ = tokio::time::sleep_until(deadline) => {
-                return state.inner.lock().unwrap().current_revision();
+                return state.inner.lock().unwrap().revision_digest();
             }
         }
     }

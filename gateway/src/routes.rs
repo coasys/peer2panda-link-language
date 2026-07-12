@@ -5,12 +5,18 @@
 //!
 //! | Method | Path         | Body / Query                     | Response                       |
 //! |--------|--------------|----------------------------------|--------------------------------|
-//! | GET    | /status      | —                                | `GatewayStatus`                |
-//! | POST   | /node/init   | `{ topic?, storagePath? }`       | `{ nodeId, topic, ready }`     |
+//! | GET    | /status      | —                                | `GatewayStatus` (+ heads)      |
+//! | POST   | /node/init   | `{ topic? }`                     | `{ nodeId, topic, ready }`     |
 //! | GET    | /triples     | `?subject=&predicate=&object=`   | `{ triples: PandaTriple[] }`   |
-//! | POST   | /triples     | `{ triples: PandaTriple[] }`     | `{ revision }`                 |
-//! | DELETE | /triples     | `{ triples: PandaTriple[] }`     | `{ revision }`                 |
-//! | GET    | /sync        | `?since=<revision>`              | `{ revision, additions, removals }` |
+//! | POST   | /triples     | `{ triples: PandaTriple[] }`     | `{ revision, inserted }`       |
+//! | DELETE | /triples     | `{ triples: PandaTriple[] }`     | `{ revision, deleted }`        |
+//! | GET    | /sync        | `?have=<author:seq,...>`         | `{ revision, heads, additions, removals, bootstrap }` |
+//!
+//! Sync rides the p2panda op-log partial order: the client sends its per-author
+//! log heights (`have`), and the gateway replies with every operation whose
+//! `seq_num` is beyond the client's head for that author (plus all operations
+//! from authors the client has never seen). A missing/empty `have` is a genuine
+//! cold-start bootstrap that returns the full folded link set.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,19 +27,18 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use serde::Deserialize;
 use serde_json::json;
 
 use crate::node::{ensure_bound, publish_and_wait};
 use crate::state::{AppState, PandaTriple};
 
-#[derive(Deserialize)]
+#[derive(serde::Deserialize)]
 pub struct NodeInitBody {
     #[serde(default)]
     pub topic: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Deserialize)]
 pub struct TriplesBody {
     #[serde(default)]
     pub triples: Vec<PandaTriple>,
@@ -41,6 +46,21 @@ pub struct TriplesBody {
 
 fn err(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+/// Parse the `have` query param — `author:seq` pairs separated by `,` — into a
+/// per-author head map. An empty/absent value yields an empty map (cold start).
+fn parse_have(raw: Option<&String>) -> HashMap<String, u32> {
+    let mut heads = HashMap::new();
+    let Some(raw) = raw else { return heads };
+    for pair in raw.split(',').filter(|s| !s.is_empty()) {
+        if let Some((author, seq)) = pair.rsplit_once(':') {
+            if let Ok(seq) = seq.parse::<u32>() {
+                heads.insert(author.to_string(), seq);
+            }
+        }
+    }
+    heads
 }
 
 /// GET /status
@@ -52,7 +72,9 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
         "nodeId": state.node_id().unwrap_or_default(),
         "topic": state.topic(),
         "ready": state.topic().is_some(),
-        "opCount": inner.change_log.len(),
+        "opCount": inner.op_log.len(),
+        "revision": inner.revision_digest(),
+        "heads": inner.heads(),
     }))
     .into_response()
 }
@@ -87,9 +109,9 @@ pub async fn get_triples(
     let triples: Vec<PandaTriple> = inner
         .index
         .values()
-        .filter(|t| subject.map_or(true, |s| &t.subject == s))
-        .filter(|t| predicate.map_or(true, |p| &t.predicate == p))
-        .filter(|t| object.map_or(true, |o| &t.object == o))
+        .filter(|t| subject.is_none_or(|s| &t.subject == s))
+        .filter(|t| predicate.is_none_or(|p| &t.predicate == p))
+        .filter(|t| object.is_none_or(|o| &t.object == o))
         .cloned()
         .collect();
 
@@ -128,30 +150,104 @@ pub async fn delete_triples(
     }
 }
 
-/// GET /sync?since=<revision>
+/// GET /sync?have=<author:seq,...>
+///
+/// Rides the op-log partial order. Returns every op the caller is missing
+/// (per-author `seq_num` beyond the caller's head) as first-class add/removal
+/// diff entries, plus the current revision digest and the gateway's own heads
+/// so the caller can advance its version vector. An absent/empty `have` is a
+/// cold-start bootstrap returning the full folded set.
 pub async fn sync(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    // Parse the `since` sequence; absent or unparseable ⇒ full state (0).
-    let since_seq = params
-        .get("since")
-        .and_then(|s| s.strip_prefix("rev-"))
-        .and_then(|n| n.parse::<u64>().ok())
-        .unwrap_or(0);
+    let have = parse_have(params.get("have"));
+    let bootstrap = have.is_empty();
 
     let inner = state.inner.lock().unwrap();
+
+    if bootstrap {
+        // Genuine cold-start: no known heads → hand over the full folded set as
+        // additions. Steady-state callers pass `have` and take the op-log path.
+        // Stamp each triple with its winning add op-hash so a freshly-bootstrapped
+        // client can still reference links in first-class removals.
+        let additions: Vec<PandaTriple> = inner
+            .index
+            .iter()
+            .map(|(key, t)| {
+                let mut t = t.clone();
+                t.op_hash = inner.observed_add(key);
+                t
+            })
+            .collect();
+        return Json(json!({
+            "revision": inner.revision_digest(),
+            "heads": inner.heads(),
+            "additions": additions,
+            "removals": Vec::<PandaTriple>::new(),
+            "bootstrap": true,
+        }))
+        .into_response();
+    }
+
+    // Steady state: walk the authoritative op-log in order, emitting every op
+    // whose per-author seq_num is beyond the caller's head for that author.
     let mut additions: Vec<PandaTriple> = Vec::new();
     let mut removals: Vec<PandaTriple> = Vec::new();
-    for entry in inner.change_log.iter().filter(|e| e.seq > since_seq) {
-        additions.extend(entry.additions.iter().cloned());
-        removals.extend(entry.removals.iter().cloned());
+    for entry in inner.op_log.iter() {
+        let caller_head = have.get(&entry.author).copied();
+        let missing = match caller_head {
+            Some(h) => entry.seq_num > h,
+            None => true, // caller has never seen this author
+        };
+        if !missing {
+            continue;
+        }
+        let mut triple = entry.record.to_triple();
+        // Stamp the op-hash so the caller can reference this add as `removedOp`
+        // in a future removal (first-class observed-remove without a round-trip).
+        triple.op_hash = Some(entry.op_hash.clone());
+        if entry.record.is_remove() {
+            removals.push(triple);
+        } else {
+            additions.push(triple);
+        }
     }
 
     Json(json!({
-        "revision": inner.current_revision(),
+        "revision": inner.revision_digest(),
+        "heads": inner.heads(),
         "additions": additions,
         "removals": removals,
+        "bootstrap": false,
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_have_reads_author_seq_pairs() {
+        let raw = "did:key:zA:3,did:key:zB:0".to_string();
+        let heads = parse_have(Some(&raw));
+        assert_eq!(heads.get("did:key:zA"), Some(&3));
+        assert_eq!(heads.get("did:key:zB"), Some(&0));
+    }
+
+    #[test]
+    fn parse_have_handles_dids_with_colons() {
+        // DIDs contain colons; we split on the LAST colon so the seq is parsed
+        // correctly and the author retains its internal colons.
+        let raw = "did:key:z6MkABC:5".to_string();
+        let heads = parse_have(Some(&raw));
+        assert_eq!(heads.get("did:key:z6MkABC"), Some(&5));
+    }
+
+    #[test]
+    fn parse_have_empty_is_cold_start() {
+        assert!(parse_have(None).is_empty());
+        assert!(parse_have(Some(&String::new())).is_empty());
+    }
 }

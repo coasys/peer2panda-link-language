@@ -40,10 +40,31 @@ exposes a small REST API. This follows the same sidecar pattern as the
 [NextGraph link language](https://github.com/coasys/nextgraph-link-language).
 
 Each AD4M perspective maps to one p2panda **topic**. Links are published as
-signed, append-only operations and gossiped to peers on the same topic; the
-gateway materialises a monotonic revision log from its processed-operation
-stream so the language can pull incremental diffs with a scalar `since` token.
-See [`gateway/README.md`](gateway/README.md) for the gateway internals.
+signed, append-only operations that form p2panda's native **per-author op-logs**
+— a real partial order (the diff-DAG). Sync rides that partial order directly:
+the language sends its per-author log heights (a version vector) as `have`, and
+the gateway returns exactly the operations it is missing, as first-class
+add / removal diff entries, together with the gateway's own heads and a
+**version-vector digest** it uses as the AD4M revision. There is no monotonic
+`rev-{seq}` counter and no timestamp snapshot. See
+[`gateway/README.md`](gateway/README.md) for the gateway internals.
+
+### Convergence model
+
+- **`currentRevision` is a content hash of per-author op-heads.** The gateway
+  digests the sorted vector of `author:seq:op-hash` triples with BLAKE3. This is
+  deterministic (same DAG → same revision regardless of arrival order), advances
+  whenever a new op lands, and is stable across restarts.
+- **The op-log is authoritative.** Folding the log from genesis reproduces the
+  exact live link set — the local KV store is just a materialised cache for fast
+  `link-pattern` queries and `render()`.
+- **Removals are first-class ops carrying the ORIGINAL op-hash.** A removal
+  references the exact add it cancels, so it is not a lossy tombstone that has to
+  be matched back by heuristic.
+- **Merge = p2panda partial order + an OR-Set.** Concurrent edits to the same
+  triple key converge via an observed-remove set keyed by op-hash with persistent
+  tombstones: `live = adds − removed`. It is commutative and idempotent — a
+  removal can even arrive before the add it tombstones and still converge.
 
 ## Key Features
 
@@ -92,8 +113,8 @@ Publish `build/bundle.js` with the template parameters:
 
 | Capability | Status | Notes |
 |------------|--------|-------|
-| `perspective-commit` | ✅ | Store locally + publish to gateway as signed p2panda operations |
-| `perspective-sync` | ✅ | Poll gateway for changes since revision, apply diff |
+| `perspective-commit` | ✅ | Store locally + publish to gateway as signed p2panda operations; removals carry the original op-hash |
+| `perspective-sync` | ✅ | Ride the op-log partial order: send per-author heads, fold missing ops, adopt the version-vector digest |
 | `perspective-query` | ✅ | Local indexed store (by source, target, predicate) |
 | `peers` | ✅ | Basic peer tracking |
 | `telepresence` | ❌ | Ephemeral messaging not yet mapped onto p2panda gossip |
@@ -136,7 +157,7 @@ peer2panda-link-language/
 │   ├── adapters-deno.ts  # Deno adapters (wrap ad4m:host)
 │   ├── store.ts          # Local link store with indexes
 │   ├── peer2panda-api.ts # Pure HTTP client for the gateway
-│   ├── sync.ts           # Sync logic (poll + diff)
+│   ├── sync.ts           # Head-based sync: send version vector, fold missing ops
 │   └── translate.ts      # LinkExpression ↔ p2panda triple translation
 ├── tests/
 │   ├── store.test.ts     # Local store tests
@@ -158,19 +179,31 @@ peer2panda-link-language/
 
 1. `commit(diff)` called by AD4M executor
 2. Links stored in local KV store (indexed by source/target/predicate)
-3. Links translated to p2panda triples (`linkToTriple`)
-4. Triples sent to gateway via `POST /triples`
-5. Gateway publishes each as a signed, append-only p2panda operation
+3. Links translated to p2panda triples (`linkToTriple`); each removal resolves
+   the ORIGINAL add's op-hash from the local `triple-key → op-hash` map and
+   carries it as `removedOp`
+4. Additions sent via `POST /triples`; removals via `DELETE /triples`
+5. Gateway publishes each as a signed, append-only p2panda operation and folds
+   it through the OR-Set; it returns the new version-vector digest as the revision
 6. p2panda gossips the operation to peers subscribed to the topic
 
 ### Sync (remote → local)
 
 1. `sync()` called periodically by AD4M executor
-2. Gateway polled via `GET /sync?since=<revision>` for incremental changes
-3. Falls back to `GET /triples` full fetch if incremental fails
-4. New triples translated to LinkExpressions (`tripleToLink`)
-5. Diff computed and applied to local store
+2. The language reads its per-author heads (the version vector) and calls
+   `GET /sync?have=<author:seq,...>`
+3. The gateway walks the op-log partial order and returns every op beyond the
+   caller's head — as first-class additions and removals — plus its own heads
+   and the current version-vector digest. An empty `have` (cold start) yields a
+   one-time bootstrap of the full folded set
+4. Returned triples are translated to LinkExpressions (`tripleToLink`); adds
+   record their `opHash`, removals clear it
+5. The diff is applied to the local store; the revision and heads are advanced
 6. `emitPerspectiveDiff()` notifies local subscribers
+
+On a gateway error the sync returns an **empty diff** and leaves the revision and
+heads untouched — there is no timestamp fallback and no fabricated revision;
+convergence simply resumes on the next cycle.
 
 ## License
 

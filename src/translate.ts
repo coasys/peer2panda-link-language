@@ -24,9 +24,14 @@ import type { PandaTriple } from "./peer2panda-api.js";
 
 /**
  * Convert a LinkExpression to a PandaTriple.
+ *
+ * `removedOp` (the op-hash of the original add being removed) is passed
+ * separately by the caller: only the removal path knows it, having looked it up
+ * from the store's triple-key → op-hash map. It travels as a first-class field
+ * so the gateway can tombstone the exact op rather than guess from the triple.
  */
-export function linkToTriple(link: LinkExpression): PandaTriple {
-    return {
+export function linkToTriple(link: LinkExpression, removedOp?: string): PandaTriple {
+    const triple: PandaTriple = {
         subject: link.data.source ?? "",
         predicate: link.data.predicate ?? "",
         object: link.data.target ?? "",
@@ -35,18 +40,33 @@ export function linkToTriple(link: LinkExpression): PandaTriple {
         signature: link.proof?.signature ?? "",
         key: link.proof?.key ?? "",
     };
+    if (removedOp) triple.removedOp = removedOp;
+    return triple;
 }
 
 /**
  * Convert a PerspectiveDiff to addition/removal triple arrays.
+ *
+ * `resolveRemovedOp` maps a removal's triple-key to the op-hash of the add it
+ * cancels, so removals go out as first-class observed-remove ops carrying the
+ * ORIGINAL op-hash. When unknown (e.g. the add was never seen locally) the
+ * removal still travels; the gateway resolves the winning add at publish time.
  */
-export function diffToTriples(diff: PerspectiveDiff): {
+export function diffToTriples(
+    diff: PerspectiveDiff,
+    resolveRemovedOp?: (tripleKey: string) => string | null,
+): {
     additions: PandaTriple[];
     removals: PandaTriple[];
 } {
     return {
-        additions: diff.additions.map(linkToTriple),
-        removals: diff.removals.map(linkToTriple),
+        additions: diff.additions.map((l) => linkToTriple(l)),
+        removals: diff.removals.map((l) => {
+            const t = linkToTriple(l);
+            const removedOp = resolveRemovedOp?.(tripleKey(t)) ?? null;
+            if (removedOp) t.removedOp = removedOp;
+            return t;
+        }),
     };
 }
 
@@ -91,39 +111,12 @@ export function triplesToDiff(
 // ---------------------------------------------------------------------------
 
 /**
- * Compute a canonical key for a triple (for dedup / diff tracking).
+ * Compute a canonical key for a triple (for dedup / op-hash mapping).
+ *
+ * The key is content-derived (subject|predicate|object) and stable across
+ * peers, so it addresses the OR-Set bucket a link belongs to regardless of
+ * which author published it.
  */
 export function tripleKey(triple: PandaTriple): string {
     return `${triple.subject}|${triple.predicate}|${triple.object}`;
-}
-
-/**
- * Compute the diff between a set of known triples and a set of remote triples.
- *
- * Returns additions (remote has, local doesn't) and removals
- * (local has, remote doesn't).
- */
-export function computeTripleDiff(
-    knownKeys: Set<string>,
-    remoteTriples: PandaTriple[],
-): { additions: PandaTriple[]; removals: Set<string> } {
-    const remoteKeys = new Set<string>();
-    const additions: PandaTriple[] = [];
-
-    for (const triple of remoteTriples) {
-        const key = tripleKey(triple);
-        remoteKeys.add(key);
-        if (!knownKeys.has(key)) {
-            additions.push(triple);
-        }
-    }
-
-    const removals = new Set<string>();
-    for (const key of knownKeys) {
-        if (!remoteKeys.has(key)) {
-            removals.add(key);
-        }
-    }
-
-    return { additions, removals };
 }

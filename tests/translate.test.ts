@@ -18,7 +18,6 @@ import {
     diffToTriples,
     triplesToDiff,
     tripleKey,
-    computeTripleDiff,
 } from "../src/translate.js";
 
 // ---------------------------------------------------------------------------
@@ -112,6 +111,16 @@ describe("translate: linkToTriple", () => {
         const triple = linkToTriple(link);
         assert.equal(triple.signature, "");
         assert.equal(triple.key, "");
+    });
+
+    it("omits removedOp when no original op-hash is supplied", () => {
+        const triple = linkToTriple(makeLink());
+        assert.equal(triple.removedOp, undefined);
+    });
+
+    it("stamps removedOp with the supplied original op-hash", () => {
+        const triple = linkToTriple(makeLink(), "op-hash-abc");
+        assert.equal(triple.removedOp, "op-hash-abc");
     });
 });
 
@@ -209,6 +218,31 @@ describe("translate: diffToTriples", () => {
         assert.equal(removals.length, 1);
         assert.equal(additions[0].subject, "ad4m://subject/1");
     });
+
+    it("resolves the original op-hash onto removals via resolveRemovedOp", () => {
+        const removedLink = makeLink({ data: { source: "gone", target: "gone", predicate: "p" } });
+        const diff = { additions: [makeLink()], removals: [removedLink] };
+
+        // Map only the removal's triple-key to a known op-hash.
+        const removedKey = tripleKey(linkToTriple(removedLink));
+        const resolve = (k: string): string | null =>
+            k === removedKey ? "orig-op-hash-42" : null;
+
+        const { additions, removals } = diffToTriples(diff, resolve);
+
+        // Additions never carry removedOp.
+        assert.equal(additions[0].removedOp, undefined);
+        // The removal carries the ORIGINAL add's op-hash as a first-class field.
+        assert.equal(removals.length, 1);
+        assert.equal(removals[0].removedOp, "orig-op-hash-42");
+    });
+
+    it("leaves removedOp unset when the op-hash is unknown locally", () => {
+        const diff = { additions: [], removals: [makeLink()] };
+        // Resolver never has the mapping (add was never seen locally).
+        const { removals } = diffToTriples(diff, () => null);
+        assert.equal(removals[0].removedOp, undefined);
+    });
 });
 
 describe("translate: triplesToDiff", () => {
@@ -223,7 +257,7 @@ describe("translate: triplesToDiff", () => {
 });
 
 // ---------------------------------------------------------------------------
-// tripleKey / computeTripleDiff
+// tripleKey
 // ---------------------------------------------------------------------------
 
 describe("translate: tripleKey", () => {
@@ -237,35 +271,10 @@ describe("translate: tripleKey", () => {
         const t2 = makeTriple({ subject: "b" });
         assert.notEqual(tripleKey(t1), tripleKey(t2));
     });
-});
 
-describe("translate: computeTripleDiff", () => {
-    it("detects additions (remote has, local does not)", () => {
-        const known = new Set<string>();
-        const remote = [makeTriple()];
-
-        const { additions, removals } = computeTripleDiff(known, remote);
-        assert.equal(additions.length, 1);
-        assert.equal(removals.size, 0);
-    });
-
-    it("detects removals (local has, remote does not)", () => {
-        const t = makeTriple();
-        const known = new Set([tripleKey(t)]);
-        const remote: PandaTriple[] = [];
-
-        const { additions, removals } = computeTripleDiff(known, remote);
-        assert.equal(additions.length, 0);
-        assert.equal(removals.size, 1);
-    });
-
-    it("no diff when synced", () => {
-        const t = makeTriple();
-        const known = new Set([tripleKey(t)]);
-        const remote = [t];
-
-        const { additions, removals } = computeTripleDiff(known, remote);
-        assert.equal(additions.length, 0);
-        assert.equal(removals.size, 0);
+    it("is author-independent (same triple, different authors → same key)", () => {
+        const t1 = makeTriple({ author: "did:key:zAlice" });
+        const t2 = makeTriple({ author: "did:key:zBob" });
+        assert.equal(tripleKey(t1), tripleKey(t2));
     });
 });

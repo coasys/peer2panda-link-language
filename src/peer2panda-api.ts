@@ -8,19 +8,19 @@
  * The gateway owns a single p2panda node: an Ed25519 signing key, a SQLite
  * operation store, and an iroh-backed peer-to-peer network. Each AD4M
  * perspective maps to one p2panda topic. Link expressions are published as
- * signed, append-only CBOR operations and gossiped to peers subscribed to
- * the same topic; the gateway maintains a monotonic revision log fed by the
- * node's processed-operation stream so this client can pull incremental
- * diffs with a scalar `since` token.
+ * signed, append-only CBOR operations forming p2panda's native per-author
+ * op-logs (a real partial order). Sync rides that op-log: this client sends
+ * its per-author log heights (`have`) and the gateway returns the operations
+ * it is missing, plus a version-vector digest revision.
  *
  * Endpoints:
- *   GET    /status                        — health + node info
+ *   GET    /status                        — health + node info + heads + revision
  *   POST   /node/init                     — ensure node is bound to a topic
  *   GET    /triples                       — query all triples
  *   GET    /triples?subject=&predicate=&object= — filtered query
  *   POST   /triples                       — publish additions
- *   DELETE /triples                       — publish removals (tombstones)
- *   GET    /sync?since=<revision>         — changes since revision
+ *   DELETE /triples                       — publish removals (first-class, carry original op-hash)
+ *   GET    /sync?have=<author:seq,...>    — ops missing beyond the caller's heads
  */
 
 import { getTransport } from "./adapters.js";
@@ -38,7 +38,14 @@ export interface PandaTriple {
     timestamp?: string;
     signature?: string;
     key?: string;
+    /** On a removal: op-hash of the add being removed (first-class observed-remove). */
+    removedOp?: string;
+    /** On a sync response: op-hash of the op that carried this triple. */
+    opHash?: string;
 }
+
+/** Per-author log heights (the version vector): author (verifying-key hex) → seq_num. */
+export type Heads = Record<string, number>;
 
 export interface GatewayStatus {
     ok: boolean;
@@ -47,6 +54,9 @@ export interface GatewayStatus {
     topic?: string;
     ready: boolean;
     opCount?: number;
+    /** Version-vector digest of per-author op-heads (the AD4M currentRevision). */
+    revision?: string;
+    heads?: Heads;
 }
 
 export interface NodeInfo {
@@ -56,9 +66,14 @@ export interface NodeInfo {
 }
 
 export interface SyncResponse {
+    /** Version-vector digest of per-author op-heads after this sync. */
     revision: string;
+    /** The gateway's per-author log heights, to advance the local version vector. */
+    heads: Heads;
     additions: PandaTriple[];
     removals: PandaTriple[];
+    /** True when this was a cold-start bootstrap (full folded set), not an incremental op-log walk. */
+    bootstrap: boolean;
 }
 
 export interface NodeInitParams {
@@ -181,11 +196,28 @@ export async function removeTriples(triples: PandaTriple[]): Promise<string | nu
 }
 
 /**
- * Get changes since revision — GET /sync?since=<revision>
+ * Encode per-author heads as the `have` query value: `author:seq` pairs joined
+ * by `,`. Authors are sorted for a stable URL.
  */
-export async function syncSince(revision?: string): Promise<SyncResponse | null> {
+export function encodeHave(heads: Heads): string {
+    return Object.keys(heads)
+        .sort()
+        .map((author) => `${author}:${heads[author]}`)
+        .join(",");
+}
+
+/**
+ * Pull the operations missing beyond the caller's per-author heads —
+ * GET /sync?have=<author:seq,...>.
+ *
+ * Passing empty heads (cold start) triggers a bootstrap that returns the full
+ * folded link set. Steady-state callers pass their known heads and receive only
+ * the incremental op-log tail.
+ */
+export async function syncSince(heads: Heads = {}): Promise<SyncResponse | null> {
     const params = new URLSearchParams();
-    if (revision) params.set("since", revision);
+    const have = encodeHave(heads);
+    if (have) params.set("have", have);
 
     const qs = params.toString();
     const url = `${_gatewayUrl}/sync${qs ? `?${qs}` : ""}`;

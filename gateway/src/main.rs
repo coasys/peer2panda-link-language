@@ -6,10 +6,13 @@
 //! The gateway owns a single p2panda node — an Ed25519 signing key, a SQLite
 //! operation store, and an iroh-backed peer-to-peer network. Each AD4M
 //! perspective maps to one p2panda topic. Link expressions are published as
-//! signed, append-only CBOR operations and gossiped to peers subscribed to the
-//! same topic; a stream-processor task materialises them into an in-memory
-//! triple index and a monotonic change log so the language can pull incremental
-//! diffs with a scalar `since` token.
+//! signed, append-only CBOR operations forming p2panda's native per-author
+//! op-logs (a real partial order). A stream-processor task folds them into an
+//! ordered op-log, an OR-Set materialised triple index, and per-author heads.
+//! Sync rides that partial order: the language sends its per-author log heights
+//! (`have`) and the gateway returns the ops it is missing plus a
+//! version-vector digest revision (a BLAKE3 hash of the per-author op-heads —
+//! never a scalar counter or timestamp).
 //!
 //! ## Configuration (environment)
 //!
