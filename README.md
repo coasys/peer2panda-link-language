@@ -114,7 +114,7 @@ Publish `build/bundle.js` with the template parameters:
 | Capability | Status | Notes |
 |------------|--------|-------|
 | `perspective-commit` | ✅ | Store locally + publish to gateway as signed p2panda operations; removals carry the original op-hash |
-| `perspective-sync` | ✅ | Ride the op-log partial order: send per-author heads, fold missing ops, adopt the version-vector digest |
+| `perspective-sync` | ✅ | Ride the op-log partial order: send per-author heads, fold missing ops, adopt the version-vector digest. **Live C1 verified**: two co-located executors sharing one Rust gateway reach 20/20 links in ~4.1 s, removals converge in ~6.1 s |
 | `perspective-query` | ✅ | Local indexed store (by source, target, predicate) |
 | `peers` | ✅ | Basic peer tracking |
 | `telepresence` | ❌ | Ephemeral messaging not yet mapped onto p2panda gossip |

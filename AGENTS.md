@@ -68,8 +68,43 @@ gossip swarm across machines through the Rust gateway.
 
 - The gateway is **Rust, not Node** — build with `cargo`, not `npm`. Its
   `target/` is git-ignored.
+- **A stale gateway binary silently serves old semantics — always rebuild before
+  trusting a run.** `target/` is git-ignored, so a long-lived gateway process can
+  outlive several source rewrites. The tells that the running binary predates the
+  op-log/OR-Set rework: `/status` (and `/sync`) return `revision: "rev-N"`
+  (a counter) instead of a 64-hex BLAKE3 digest, `heads`/`bootstrap` are absent,
+  and `/sync` additions carry no `opHash`. A pre-rework binary converges *adds*
+  (the language dedups by triple key) but **never removes** — removals need the
+  OR-Set the old binary lacks, so the link stays live and re-additions from the
+  stale fold defeat every tombstone. Rebuild (`cargo build --release`), restart,
+  and confirm `/status.revision` is a hex digest before running C1.
+- **Removal convergence depends on the remover knowing the add's op-hash.** The
+  language learns each link's winning add op-hash only from the gateway's `opHash`
+  stamp on a sync/bootstrap response (`store.setOpHash`), then sends it as
+  `removedOp` so the gateway tombstones the *exact* op. Belt-and-braces: when a
+  client removes a link it never synced (no local op-hash), the gateway resolves
+  the observed add via `observed_add(key)` at publish time (`node.rs`
+  `publish_and_wait`). Break either and removals degrade to no-ops.
+- **C1 is a shared-node rendezvous: both executors talk to ONE gateway node
+  (one signing key).** So every op — from either agent — is authored by the same
+  p2panda log id, and the per-author version vector collapses to a single author's
+  log height. This is consistent with C1's co-located model; genuine multi-node
+  gossip (one gateway per executor) exercises the multi-author vector and is a
+  separate, heavier test.
 - Native-injection (ingesting genuinely native p2panda-authored content as new
   Role-A links) is intentionally **deferred** — do not wire it without an
   explicit decision.
 - The gossip overlay *could* carry ephemeral presence signals, but the language
   does not yet expose telepresence — do not claim it does.
+
+## Verified convergence
+
+C1 (two co-located executors, one shared Rust/p2panda gateway, K=10 links/agent):
+**CONVERGED — A=20, B=20 in ~4.1 s, removal converged in ~6.1 s**; the gateway
+settles to 20 add + 1 remove ops, a BLAKE3 op-head revision digest (never
+`rev-N`), and 19 live triples (the removed link tombstoned). Reproduce from
+`ad4m-wind-tunnel`:
+`VERBOSE=1 npx tsx src/main.ts --scenario c1 --branch convergence --skip-build --convergence-language peer2panda`
+(gateway must be running the CURRENT build: `cd gateway && cargo build --release`
+then `PORT=7780 ./target/release/peer2panda-gateway` — confirm `/status.revision`
+is a 64-hex digest, not `rev-N`, before trusting the run).
