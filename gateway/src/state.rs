@@ -24,9 +24,12 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use p2panda::streams::EphemeralStreamPublisher;
 use p2panda_core::Hash;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, Notify};
+
+use crate::telepresence::{PresenceMsg, TelepresenceState};
 
 /// A triple as exchanged with the link language over REST.
 ///
@@ -353,6 +356,11 @@ pub struct AppState {
     pub notify: Notify,
     /// Serialises node binding so concurrent `/node/init` calls bind once.
     pub bind_lock: tokio::sync::Mutex<()>,
+    /// Derived ephemeral-presence view (online peers + signal inbox). Structurally
+    /// separate from [`Inner`] — presence traffic never touches the op-log.
+    pub telepresence: Mutex<TelepresenceState>,
+    /// Publisher into the ephemeral gossip overlay; `None` until the node is bound.
+    pub presence_tx: Mutex<Option<EphemeralStreamPublisher<PresenceMsg>>>,
 }
 
 impl AppState {
@@ -366,7 +374,14 @@ impl AppState {
             applied: Mutex::new(std::collections::HashSet::new()),
             notify: Notify::new(),
             bind_lock: tokio::sync::Mutex::new(()),
+            telepresence: Mutex::new(TelepresenceState::default()),
+            presence_tx: Mutex::new(None),
         }
+    }
+
+    /// Clone the ephemeral-presence publisher, if the node has been bound.
+    pub fn presence_publisher(&self) -> Option<EphemeralStreamPublisher<PresenceMsg>> {
+        self.presence_tx.lock().unwrap().clone()
     }
 
     pub fn node_id(&self) -> Option<String> {

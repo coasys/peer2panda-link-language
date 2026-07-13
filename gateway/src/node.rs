@@ -27,6 +27,7 @@ use p2panda::streams::{StreamEvent, StreamFrom};
 use p2panda_core::{Hash, SigningKey, Topic};
 
 use crate::state::{AppState, LinkRecord, PandaTriple, PublishReq};
+use crate::telepresence::{now_ms, PresenceMsg};
 
 fn database_url() -> String {
     std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite::memory:".to_string())
@@ -77,6 +78,19 @@ pub async fn ensure_bound(
         .await
         .map_err(|e| format!("stream_from failed: {e}"))?;
 
+    // Ephemeral telepresence overlay — a SEPARATE gossip stream on a topic
+    // derived from (but distinct from) the op-log topic. p2panda's
+    // `ephemeral_stream` is non-persisted and online-only, so presence traffic
+    // never enters the op-log and cannot move `currentRevision`. Opened here,
+    // while `node` is still in scope, before it is moved into the processor task.
+    let presence_topic = Topic::from(Hash::digest(
+        format!("{topic_display}:telepresence").as_bytes(),
+    ));
+    let (presence_pub, mut presence_rx) = node
+        .ephemeral_stream::<PresenceMsg>(presence_topic)
+        .await
+        .map_err(|e| format!("ephemeral_stream failed: {e}"))?;
+
     // Publisher task — owns the publish handle `tx`.
     let (pub_tx, mut pub_rx) = tokio::sync::mpsc::channel::<PublishReq>(256);
     tokio::spawn(async move {
@@ -114,9 +128,23 @@ pub async fn ensure_bound(
         eprintln!("[gateway] operation stream ended");
     });
 
+    // Presence subscriber task — the single writer to `TelepresenceState`,
+    // mirroring how the processor task is the single writer to `Inner`. Reads
+    // signed ephemeral messages off the gossip overlay; invalid ones are already
+    // dropped by the stream, so every message here is verified.
+    let tp_state = state.clone();
+    tokio::spawn(async move {
+        while let Some(msg) = presence_rx.next().await {
+            let body = msg.body().clone();
+            tp_state.telepresence.lock().unwrap().apply(body, now_ms());
+        }
+        eprintln!("[gateway] presence stream ended");
+    });
+
     *state.node_id.lock().unwrap() = Some(node_id.clone());
     *state.topic.lock().unwrap() = Some(topic_display.clone());
     *state.publish_tx.lock().unwrap() = Some(pub_tx);
+    *state.presence_tx.lock().unwrap() = Some(presence_pub);
 
     println!("[gateway] node bound: id={node_id} topic={topic_display}");
     Ok((node_id, topic_display))
@@ -200,4 +228,20 @@ async fn wait_applied(state: &Arc<AppState>, hash: &str) -> String {
             }
         }
     }
+}
+
+/// Publish a presence message onto the ephemeral gossip overlay.
+///
+/// The publisher is cloned out from under the lock so the async `publish` never
+/// holds the mutex. Errors if the node is not yet bound — the language guarantees
+/// a connection before any telepresence call, but the gateway degrades gracefully
+/// rather than panicking.
+pub async fn publish_presence(state: &Arc<AppState>, msg: PresenceMsg) -> Result<(), String> {
+    let publisher = state
+        .presence_publisher()
+        .ok_or("presence overlay not initialised (node not bound)")?;
+    publisher
+        .publish(msg)
+        .await
+        .map_err(|e| format!("presence publish failed: {e}"))
 }

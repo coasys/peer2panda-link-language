@@ -37,6 +37,16 @@ import * as store from "./src/store.js";
 import { performSync, resetKnownTriples, markTriplesKnown, unmarkTripleKnown } from "./src/sync.js";
 import * as api from "./src/peer2panda-api.js";
 import { diffToTriples, tripleKey } from "./src/translate.js";
+import {
+    initTelepresence,
+    resetTelepresence,
+    setOnlineStatus as tpSetOnlineStatus,
+    getOnlineAgents as tpGetOnlineAgents,
+    sendSignal as tpSendSignal,
+    sendBroadcast as tpSendBroadcast,
+    registerSignalCallback as tpRegisterSignalCallback,
+    pollInbox,
+} from "./src/telepresence.js";
 
 // Adapter imports (interfaces for singletons, Deno impls for init)
 import { initTransport, initStorage } from "./src/adapters.js";
@@ -130,6 +140,9 @@ const language = defineLanguage({
 
         if (configured) {
             api.setGatewayUrl(PEER2PANDA_GATEWAY_URL);
+            // Telepresence rides the gateway's p2panda ephemeral-stream overlay,
+            // structurally separate from the op-log — presence never moves the revision.
+            initTelepresence(PEER2PANDA_GATEWAY_URL, myDid);
         } else {
             console.warn(
                 "[peer2panda-link-language] init: template variables not yet filled — " +
@@ -148,6 +161,7 @@ const language = defineLanguage({
         configured = false;
         connectingPromise = null;
         resetKnownTriples();
+        resetTelepresence();
         console.log("[peer2panda-link-language] teardown");
     },
 
@@ -221,6 +235,14 @@ const language = defineLanguage({
                 emitPerspectiveDiff(diff);
             }
 
+            // Drain the telepresence inbox on the same cadence as op-log sync.
+            // Non-fatal: a presence hiccup must never break perspective sync.
+            try {
+                await pollInbox();
+            } catch (err) {
+                console.warn("[peer2panda-link-language] inbox poll error:", err);
+            }
+
             return diff;
         },
 
@@ -268,6 +290,35 @@ const language = defineLanguage({
             return store.listPeers();
         },
     },
+
+    // -----------------------------------------------------------------------
+    // telepresence — ephemeral presence/signal/broadcast over the gateway's
+    // p2panda ephemeral-stream overlay (separate from the op-log; never moves
+    // currentRevision). No-ops safely when the language is unconfigured.
+    // -----------------------------------------------------------------------
+    telepresence: {
+        async setOnlineStatus(status: unknown): Promise<void> {
+            await tpSetOnlineStatus(status);
+        },
+
+        async getOnlineAgents(): Promise<unknown[]> {
+            return tpGetOnlineAgents();
+        },
+
+        async sendSignal(remoteDid: string, payload: unknown): Promise<object> {
+            return tpSendSignal(remoteDid, payload);
+        },
+
+        async sendBroadcast(payload: unknown): Promise<object> {
+            return tpSendBroadcast(payload);
+        },
+
+        async registerSignalCallback(
+            callback: (signal: { from: string; payload: unknown }) => void,
+        ): Promise<void> {
+            await tpRegisterSignalCallback(callback);
+        },
+    },
 });
 
 // ---------------------------------------------------------------------------
@@ -289,6 +340,11 @@ export const {
     perspectiveQueryRun,
     peersSetLocal,
     peersRemote,
+    telepresenceSetOnlineStatus,
+    telepresenceGetOnlineAgents,
+    telepresenceSendSignal,
+    telepresenceSendBroadcast,
+    telepresenceRegisterSignalCallback,
 } = language;
 
 export default language;

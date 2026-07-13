@@ -24,6 +24,7 @@
 mod node;
 mod routes;
 mod state;
+mod telepresence;
 
 use std::sync::Arc;
 
@@ -55,6 +56,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .delete(routes::delete_triples),
         )
         .route("/sync", get(routes::sync))
+        .route("/telepresence/status", post(routes::tp_status))
+        .route("/telepresence/peers", get(routes::tp_peers))
+        .route("/telepresence/signal", post(routes::tp_signal))
+        .route("/telepresence/broadcast", post(routes::tp_broadcast))
+        .route("/telepresence/inbox", get(routes::tp_inbox))
         .with_state(state);
 
     let port = port();

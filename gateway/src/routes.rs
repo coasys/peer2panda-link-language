@@ -27,10 +27,11 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
-use crate::node::{ensure_bound, publish_and_wait};
+use crate::node::{ensure_bound, publish_and_wait, publish_presence};
 use crate::state::{AppState, PandaTriple};
+use crate::telepresence::{now_ms, PresenceMsg, PRESENCE_TTL};
 
 #[derive(serde::Deserialize)]
 pub struct NodeInitBody {
@@ -222,6 +223,120 @@ pub async fn sync(
         "bootstrap": false,
     }))
     .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Telepresence — the ephemeral gossip overlay. These handlers publish onto /
+// read from `TelepresenceState`; none of them touches the op-log or the
+// revision digest, so presence can never perturb convergence.
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Deserialize)]
+pub struct StatusBody {
+    pub did: String,
+    #[serde(default)]
+    pub status: Value,
+}
+
+#[derive(serde::Deserialize)]
+pub struct SignalBody {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+#[derive(serde::Deserialize)]
+pub struct BroadcastBody {
+    pub from: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+/// POST /telepresence/status — announce the local agent online with a status.
+pub async fn tp_status(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<StatusBody>,
+) -> Response {
+    if body.did.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "did required");
+    }
+    // Learn our own DID so our gossip echo is filtered from peers/inbox. The
+    // guard is a temporary dropped before the await below — no lock held across it.
+    state.telepresence.lock().unwrap().set_self_did(&body.did);
+    let msg = PresenceMsg::Status {
+        did: body.did,
+        status: body.status,
+    };
+    match publish_presence(&state, msg).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, e),
+    }
+}
+
+/// GET /telepresence/peers — currently-online peers (TTL-filtered, self excluded).
+pub async fn tp_peers(State(state): State<Arc<AppState>>) -> Response {
+    let now = now_ms();
+    let peers = {
+        let mut tp = state.telepresence.lock().unwrap();
+        // Evict stale peers before reading, so the map never accumulates dead DIDs.
+        tp.prune(now, PRESENCE_TTL);
+        tp.peers(now, PRESENCE_TTL)
+    };
+    Json(peers).into_response()
+}
+
+/// POST /telepresence/signal — directed signal to a specific peer DID.
+pub async fn tp_signal(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SignalBody>,
+) -> Response {
+    if body.from.is_empty() || body.to.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "from and to required");
+    }
+    state.telepresence.lock().unwrap().set_self_did(&body.from);
+    let msg = PresenceMsg::Signal {
+        from: body.from,
+        to: body.to,
+        payload: body.payload,
+    };
+    match publish_presence(&state, msg).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, e),
+    }
+}
+
+/// POST /telepresence/broadcast — broadcast to all peers subscribed to the topic.
+pub async fn tp_broadcast(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<BroadcastBody>,
+) -> Response {
+    if body.from.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "from required");
+    }
+    state.telepresence.lock().unwrap().set_self_did(&body.from);
+    let msg = PresenceMsg::Broadcast {
+        from: body.from,
+        payload: body.payload,
+    };
+    match publish_presence(&state, msg).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, e),
+    }
+}
+
+/// GET /telepresence/inbox?since=<seq> — signals delivered to the local agent
+/// with a sequence number strictly greater than `since` (the client's cursor).
+pub async fn tp_inbox(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let since = params
+        .get("since")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let msgs = state.telepresence.lock().unwrap().inbox_since(since);
+    Json(msgs).into_response()
 }
 
 #[cfg(test)]

@@ -94,8 +94,22 @@ gossip swarm across machines through the Rust gateway.
 - Native-injection (ingesting genuinely native p2panda-authored content as new
   Role-A links) is intentionally **deferred** — do not wire it without an
   explicit decision.
-- The gossip overlay *could* carry ephemeral presence signals, but the language
-  does not yet expose telepresence — do not claim it does.
+- **Telepresence rides p2panda's native `ephemeral_stream`, NOT the op-log.** The
+  gateway opens a second stream on a topic derived as `BLAKE3(op_topic + ":telepresence")`
+  (`node.rs` `ensure_bound`). `ephemeral_stream` is **non-persisted, online-only,
+  signed** gossip, so presence messages never enter the op DAG and **cannot** move
+  `currentRevision` — the ephemeral invariant is *structural*, not a convention
+  (`TelepresenceState` shares no state with `Inner`). Wire: `PresenceMsg`
+  (`Status`/`Signal`/`Broadcast`, opaque `serde_json::Value` payloads, CBOR via
+  `p2panda_core::cbor`) → single-writer subscriber task folds into `TelepresenceState`
+  → REST at `/telepresence/{status,peers,signal,broadcast,inbox}`. The gateway's node
+  has ONE signing key, not a DID; the AD4M DID travels *inside* the payload and the
+  gateway routes by DID (`self_did` learned from any outgoing call, filters own echo).
+  Inbox cursor is a **1-based monotonic `seq`** (`?since=<seq>`, exclusive) — the
+  client polls it each sync cycle. **Delivery is best-effort** (ephemeral gossip has
+  no store-and-forward; a signal can be dropped during mesh warmup — re-send if it
+  must arrive). Do NOT add persistence to "guarantee" delivery: that would defeat the
+  ephemeral invariant and is the wrong semantic for presence.
 
 ## Verified convergence
 
